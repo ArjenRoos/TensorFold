@@ -26,6 +26,22 @@ const int = trail.int;
 pub const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, follow: []const u32 };
 const Result = struct { rows: u32, keep: u32, got: []const u32 };
 const Unread = struct { event: usize, handle: u64 };
+
+// SilentLLM PoC helpers: monotonic clock and a blocking sleep without needing an async Io.
+extern "c" fn clock_gettime(clk_id: std.c.clockid_t, tp: *std.c.timespec) c_int;
+fn monoNs() u64 {
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @intCast(@as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec));
+}
+fn sleepNs(ns: u64) void {
+    const t: std.c.timespec = .{
+        .sec = @intCast(@divFloor(@as(i128, ns), 1_000_000_000)),
+        .nsec = @intCast(@mod(@as(i128, ns), 1_000_000_000)),
+    };
+    _ = std.c.nanosleep(&t, null);
+}
+
 pub const Engine = struct {
     const pieces_ = @import("pieces.zig");
     pub const beginStream = pieces_.beginStream;
@@ -49,13 +65,17 @@ pub const Engine = struct {
     alone: bool = true, // this step has one live stream: its copies may take their ramp
     lone_kept: [2][lone_costs.bands]?lone_costs.Kept = @splat(@splat(null)), // the newest lone calibrations, greedy then sampled, a band each
     steps: u64 = 0,
+    // SilentLLM PoC: runtime GPU budget as a duty cycle between rounds.
+    // budget_pct 0..100 (100 = full speed, no sleeping); TENSORFOLD_BUDGET_PCT sets the start value.
+    budget_pct: std.atomic.Value(u32) = .init(100),
+    round_ns: std.atomic.Value(u64) = .init(0), // measured work time of the previous step()
     grammar_round: @import("grammar_time.zig").Round = .{},
     grammar_workers: @import("grammar_parallel.zig").State = .{},
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
-        return .{
+        var e: Engine = .{
             .gpa = gpa,
             .cfg = cfg,
             .backend = backend,
@@ -81,6 +101,22 @@ pub const Engine = struct {
                 .batched_heads = cfg.draft_streams,
             },
         };
+        // SilentLLM PoC: optional start budget from the environment (0..100, default 100).
+        if (std.c.getenv("TENSORFOLD_BUDGET_PCT")) |v| {
+            if (std.fmt.parseInt(u32, std.mem.span(v), 10)) |p| {
+                e.budget_pct.store(@min(p, 100), .monotonic);
+            } else |_| {}
+        }
+        return e;
+    }
+
+    /// SilentLLM PoC: set the runtime GPU budget in percent (clamped to 0..100); 100 disables sleeping.
+    pub fn setBudgetPct(e: *Engine, pct: u32) void {
+        e.budget_pct.store(@min(pct, 100), .monotonic);
+    }
+
+    pub fn budgetPct(e: *const Engine) u32 {
+        return e.budget_pct.load(.monotonic);
     }
 
     pub fn deinit(e: *Engine) void {
@@ -119,6 +155,20 @@ pub const Engine = struct {
 
     /// One round for every live stream (Python `_family_step`).
     pub fn step(e: *Engine) !void {
+        // SilentLLM PoC: throttle between rounds. After the previous round's readFeed returned
+        // and before this round's queueNext submits, the GPU is idle; sleeping here genuinely
+        // lowers GPU utilization. sleep = round_time * (100 - b) / b, so the duty cycle lands
+        // at b percent of full speed. b == 100 sleeps nothing; the KV cache is untouched.
+        const b = e.budget_pct.load(.monotonic);
+        if (b < 100) {
+            const r = e.round_ns.load(.monotonic);
+            if (r > 0) {
+                const bb: u64 = @max(b, 1);
+                const sleep_ns = @min(@as(u64, r) * (100 - b) / bb, 1_000_000_000);
+                sleepNs(sleep_ns);
+            }
+        }
+        const t0 = monoNs();
         _ = e.arena.reset(.retain_capacity);
         const a = e.arena.allocator();
         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
@@ -158,6 +208,7 @@ pub const Engine = struct {
         try trail.resolve(e);
         try e.sweep();
         try trail.state(e);
+        e.round_ns.store(monoNs() - t0, .monotonic); // SilentLLM PoC: this round's work time
     }
 
     /// Least recently served streams within the stream and row limits, never cutting pending or forced rows.
