@@ -343,6 +343,16 @@ pub const Memory = @import("engine_status.zig").Memory;
 pub const MemorySource = @import("engine_status.zig").MemorySource;
 pub const Status = @import("engine_status.zig").Status;
 
+/// SilentLLM PoC: the runtime GPU budget and round telemetry, readable from any thread (atomics only).
+pub const BudgetStatus = struct {
+    budget_pct: u32 = 100,
+    rounds: u64 = 0,
+    /// Work time of the previous round in nanoseconds (what the throttle sleeps against).
+    round_ns: u64 = 0,
+    /// Cumulative GPU seconds from command-buffer timestamps; null when the backend does not time itself.
+    gpu_seconds: ?f64 = null,
+};
+
 pub const SubmitError = error{ Closed, Busy, InvalidSpans, Stale, InvalidRequest, MemoryPressure }; // Stale: put-back has not reached the device
 
 /// What a request refused under critical memory pressure says (a 503).
@@ -410,6 +420,8 @@ pub const Engine = struct {
         encode_voice: ?*const fn (ctx: *anyopaque, gpa: Allocator, wav: []const u8) EncodeVoiceError![][10]i32 = null,
         /// Folded Memory Weights v3 synchronous op on the engine thread; null when not attached.
         memory_op: ?*const fn (ctx: *anyopaque, op: *const MemoryOp) MemoryResult = null,
+        /// SilentLLM PoC: runtime GPU budget — get, or set when `set_pct` is non-null; returns the pct in effect, null when unsupported.
+        budget: ?*const fn (ctx: *anyopaque, set_pct: ?u32, out: *BudgetStatus) ?u32 = null,
     };
 
     pub fn info(e: Engine) Info {
@@ -444,6 +456,12 @@ pub const Engine = struct {
     }
     pub fn status(e: Engine, out: *Status, stream_tokens: []u32) void {
         e.vtable.status(e.ctx, out, stream_tokens);
+    }
+
+    /// SilentLLM PoC: read the runtime GPU budget into `out`, optionally setting it first; null when the engine has none.
+    pub fn budget(e: Engine, set_pct: ?u32, out: *BudgetStatus) ?u32 {
+        const f = e.vtable.budget orelse return null;
+        return f(e.ctx, set_pct, out);
     }
     pub fn memory(e: Engine, reset_peak: bool) ?Memory {
         return e.vtable.memory(e.ctx, reset_peak);

@@ -69,7 +69,14 @@ pub const Metal = struct {
     }
 
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .cancel_prefill = cancelPrefillFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .reports_fill = true } };
+        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .cancel_prefill = cancelPrefillFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .reports_fill = true, .gpu_seconds = gpuSecondsFn } };
+    }
+
+    /// SilentLLM PoC: the Metal backend's cumulative GPU seconds (command-buffer timestamps) as f64 seconds.
+    fn gpuSecondsFn(ptr: *anyopaque) f64 {
+        _ = ptr;
+        const ns = mtl.command.gpu_ns_total.load(.monotonic);
+        return @as(f64, @floatFromInt(ns)) / 1e9;
     }
 
     fn cast(ptr: *anyopaque) *Metal {

@@ -26,6 +26,7 @@ const imprint = @import("imprint_routes.zig");
 const flush = @import("cache_flush.zig");
 const slide_forget = @import("slide_forget.zig");
 const voice_routes = @import("drama_voice_routes.zig");
+const silentllm = @import("silentllm_routes.zig");
 const Server = @import("server.zig").Server;
 const request_gate = @import("request_gate.zig");
 const admission = @import("request_admission.zig");
@@ -121,6 +122,8 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, route, "/api/version")) return ollama.version(srv, conn, a);
     if (auth_scope.modelId(route)) |id| return status.model(srv, conn, a, id) catch {};
     if (std.mem.endsWith(u8, route, "/models")) return status.models(srv, conn, a) catch {};
+    if (std.mem.eql(u8, route, silentllm.status_path)) return silentllm.getStatus(srv, conn, a); // SilentLLM PoC
+    if (std.mem.eql(u8, route, silentllm.budget_path)) return silentllm.getBudget(srv, conn, a); // SilentLLM PoC
     unknown(conn, a);
 }
 
@@ -142,6 +145,7 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, route, flush.path)) { // an admin action outside admission: it waits for requests, holding no slot
         return flush.post(srv, conn, a);
     }
+    if (std.mem.eql(u8, route, silentllm.budget_path)) return silentllm.postBudget(srv, conn, a); // SilentLLM PoC: control write outside admission
     for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) return tokens.post(srv, conn, a, route);
     const is_speech = std.mem.eql(u8, route, "/v1/audio/speech");
     const is_voices = srv.config.voice.manage and std.mem.eql(u8, route, "/v1/voices");

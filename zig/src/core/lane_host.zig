@@ -179,6 +179,7 @@ pub const LaneHost = struct {
         .drain = rows_host.drain,
         .load = load.attach,
         .memory_op = memory_host.call,
+        .budget = budgetFn,
     };
 
     const scored_vtable: Engine.VTable = blk: {
@@ -200,6 +201,20 @@ pub const LaneHost = struct {
 
     fn self(ctx: *anyopaque) *LaneHost {
         return @ptrCast(@alignCast(ctx));
+    }
+
+    /// SilentLLM PoC: the engine's runtime GPU budget and round timing. The fields are atomics, so this
+    /// is safe off the engine thread; setting the budget is the intended runtime control.
+    fn budgetFn(ctx: *anyopaque, set_pct: ?u32, out: *api.BudgetStatus) ?u32 {
+        const h = self(ctx);
+        if (set_pct) |p| h.core.setBudgetPct(p);
+        out.* = .{
+            .budget_pct = h.core.budgetPct(),
+            .rounds = @atomicLoad(u64, &h.core.steps, .monotonic), // plain field written on the engine thread; a racy read is a torn count at worst
+            .round_ns = h.core.round_ns.load(.monotonic),
+            .gpu_seconds = if (h.core.backend.vtable.gpu_seconds) |f| f(h.core.backend.ptr) else null,
+        };
+        return out.budget_pct;
     }
 
     fn infoFn(ctx: *anyopaque) Info {

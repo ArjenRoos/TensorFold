@@ -13,6 +13,9 @@ const metal4 = @import("metal4.zig");
 const Id = objc.Id;
 const Size = types.Size;
 
+/// SilentLLM PoC: cumulative GPU nanoseconds over every waited command buffer (timestamps), readable off the engine thread.
+pub var gpu_ns_total: std.atomic.Value(u64) = .init(0);
+
 pub const Queue = struct {
     id: Id,
     m4: ?*metal4.State = null,
@@ -130,7 +133,9 @@ pub const CommandBuffer = struct {
         const metrics = @import("pass_metrics.zig");
         const start = metrics.time();
         if (self.slot()) |s| s.wait(self.use) else objc.msg(void, self.id, "waitUntilCompleted", .{});
-        if (start != 0) metrics.wait(start, self.gpuSeconds());
+        const g = self.gpuSeconds();
+        if (g > 0) _ = gpu_ns_total.fetchAdd(@intFromFloat(g * 1e9), .monotonic); // SilentLLM PoC: global GPU-time counter
+        if (start != 0) metrics.wait(start, g);
     }
 
     pub fn status(self: CommandBuffer) types.CommandBufferStatus {

@@ -168,6 +168,8 @@ pub const Backend = struct {
         pieces: ?*const fn (ptr: *anyopaque, list: []const Piece) anyerror!void = null,
         /// Before a round's `finish` / `join` calls (Config.replay_runs): their shared work in one go.
         finals: ?*const fn (ptr: *anyopaque, streams: []const *Stream) anyerror!void = null,
+        /// SilentLLM PoC: cumulative GPU seconds from command-buffer timestamps; null when the backend does not time itself.
+        gpu_seconds: ?*const fn (ptr: *anyopaque) f64 = null,
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).
