@@ -69,6 +69,7 @@ pub const Engine = struct {
     // budget_pct 0..100 (100 = full speed, no sleeping); TENSORFOLD_BUDGET_PCT sets the start value.
     budget_pct: std.atomic.Value(u32) = .init(100),
     round_ns: std.atomic.Value(u64) = .init(0), // measured work time of the previous step()
+    fill_ns: std.atomic.Value(u64) = .init(0),  // v0.1.1: measured work time of the previous prefill chunk
     grammar_round: @import("grammar_time.zig").Round = .{},
     grammar_workers: @import("grammar_parallel.zig").State = .{},
     arena: std.heap.ArenaAllocator, // a round's temporaries
@@ -115,6 +116,22 @@ pub const Engine = struct {
         e.budget_pct.store(@min(pct, 100), .monotonic);
     }
 
+    /// SilentLLM v0.1.1: shared throttle between work units — sleep work_ns*(100-b)/b when b<100
+    /// (b=100 or no measured work yet: no sleep). Used between decode rounds (step) and between
+    /// prefill chunks (host fill path). Only timing changes; computation is untouched.
+    pub fn throttleWork(e: *Engine, work_ns: u64) void {
+        const b = e.budget_pct.load(.monotonic);
+        if (b >= 100 or work_ns == 0) return;
+        const bb: u64 = @max(b, 1);
+        const sleep_ns = @min(work_ns * (100 - b) / bb, 1_000_000_000);
+        sleepNs(sleep_ns);
+    }
+
+    /// v0.1.1: throttle between prefill chunks (previous chunk's measured time).
+    pub fn throttleFill(e: *Engine) void {
+        e.throttleWork(e.fill_ns.load(.monotonic));
+    }
+
     pub fn budgetPct(e: *const Engine) u32 {
         return e.budget_pct.load(.monotonic);
     }
@@ -155,19 +172,10 @@ pub const Engine = struct {
 
     /// One round for every live stream (Python `_family_step`).
     pub fn step(e: *Engine) !void {
-        // SilentLLM PoC: throttle between rounds. After the previous round's readFeed returned
-        // and before this round's queueNext submits, the GPU is idle; sleeping here genuinely
-        // lowers GPU utilization. sleep = round_time * (100 - b) / b, so the duty cycle lands
-        // at b percent of full speed. b == 100 sleeps nothing; the KV cache is untouched.
-        const b = e.budget_pct.load(.monotonic);
-        if (b < 100) {
-            const r = e.round_ns.load(.monotonic);
-            if (r > 0) {
-                const bb: u64 = @max(b, 1);
-                const sleep_ns = @min(@as(u64, r) * (100 - b) / bb, 1_000_000_000);
-                sleepNs(sleep_ns);
-            }
-        }
+        // SilentLLM: throttle between rounds (GPU idle after the previous readFeed, before the
+        // next queueNext). Same shared mechanism as between prefill chunks: sleep round_time *
+        // (100-b)/b so the duty cycle lands at b percent; b == 100 sleeps nothing; KV untouched.
+        e.throttleWork(e.round_ns.load(.monotonic));
         const t0 = monoNs();
         _ = e.arena.reset(.retain_capacity);
         const a = e.arena.allocator();

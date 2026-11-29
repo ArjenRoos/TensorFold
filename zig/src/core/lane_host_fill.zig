@@ -215,6 +215,10 @@ fn fillAt(h: *LaneHost, at: usize) void {
     var line: lane_trace.Event = if (h.trace) |t| .fill(t, job.id, job.seq, if (first) job.stream.cached else job.stream.fill_at.load(.monotonic)) else undefined;
     defer if (h.trace) |t| t.end(&line);
     job.fill_began = true;
+    // SilentLLM v0.1.1: throttle between prefill chunks — same runtime budget as between decode
+    // rounds; sleeps only while the GPU is idle between chunks, so computation is unchanged.
+    h.core.throttleFill();
+    const t0f = std.Io.Clock.awake.now(h.io);
     load.calling(h, job);
     const cap = capRows(h, remaining(h, job)); // the engine's default caps only past the threshold rows
     const done = h.core.fillStreamCommitted(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap) catch |e| {
@@ -233,6 +237,8 @@ fn fillAt(h: *LaneHost, at: usize) void {
     if (first and restoreSettled(&job.stream)) job.reported();
     load.progress(h, job);
     @import("lane_host_status.zig").publish(h); // a reader sees the rows this chunk added
+    // SilentLLM v0.1.1: remember this chunk's compute time for the next chunk's throttle sleep
+    h.core.fill_ns.store(@intCast(t0f.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds()), .monotonic);
     if (h.trace != null) line.rows_to = if (done) job.stream.prompt_len else job.stream.fill_at.load(.monotonic);
     if (!done) return;
     _ = h.filling.orderedRemove(at);
