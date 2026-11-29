@@ -84,11 +84,18 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
         const before = if (h.srpt.on) @import("lane_host_srpt.zig").emittedTotal(h.core.live.items) else 0;
         var round = if (h.trace) |t| lane_trace.Event.round(t, h.core.live.items.len) else undefined;
         h.core.step() catch |e| {
-            if (h.trace) |t| t.endFailed(&round);
+            if (h.trace) |t| {
+                round.budget = h.core.budgetPct(); // SilentLLM diagnostic trace
+                t.endFailed(&round);
+            }
             ends.failRound(h, e);
             continue;
         };
-        if (h.trace) |t| t.end(&round);
+        if (h.trace) |t| {
+            round.budget = h.core.budgetPct(); // SilentLLM diagnostic trace
+            round.round_ms = @as(f64, @floatFromInt(h.core.round_ns.load(.monotonic))) / 1e6;
+            t.end(&round);
+        }
         if (timed) {
             const ns: i64 = @intCast(r0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds());
             if (owed) h.share.rounded(ns);

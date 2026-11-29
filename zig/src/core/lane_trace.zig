@@ -14,6 +14,9 @@ pub const Event = struct {
     rows_from: usize = 0,
     rows_to: usize = 0,
     ok: bool = true, // false: the call, round or completion failed (its rows: what was filled before the failure)
+    // SilentLLM diagnostic trace: runtime budget at the round, and the previous round's work time (ms)
+    budget: u32 = 100,
+    round_ms: f64 = 0,
 
     /// A prompt call of request `id` (admission `stream`) begun now at row `from`.
     pub fn fill(t: *const Trace, id: u64, stream: u64, from: usize) Event {
@@ -92,8 +95,8 @@ pub const Trace = struct {
     /// One line in one streaming write (no lock: the OS keeps a shared offset whole); a short write stops the trace.
     pub fn line(t: *Trace, e: Event) void {
         if (t.broken.load(.monotonic)) return;
-        var buf: [208]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{{\"t0_ns\":{d},\"t1_ns\":{d},\"kind\":\"{t}\",\"id\":{d},\"stream\":{d},\"rows_from\":{d},\"rows_to\":{d},\"ok\":{}}}\n", .{ e.t0_ns, e.t1_ns, e.kind, e.id, e.stream, e.rows_from, e.rows_to, e.ok }) catch return;
+        var buf: [280]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{{\"t0_ns\":{d},\"t1_ns\":{d},\"kind\":\"{t}\",\"id\":{d},\"stream\":{d},\"rows_from\":{d},\"rows_to\":{d},\"ok\":{},\"budget\":{d},\"round_ms\":{d}}}\n", .{ e.t0_ns, e.t1_ns, e.kind, e.id, e.stream, e.rows_from, e.rows_to, e.ok, e.budget, e.round_ms }) catch return;
         const n = t.file.writeStreaming(t.io, &.{}, &.{text}, 1) catch 0;
         if (n == text.len) return;
         if (!t.broken.swap(true, .monotonic)) std.log.warn("TF_LANE_TRACE: a write gave {d} of {d} bytes; the trace stops here", .{ n, text.len });
