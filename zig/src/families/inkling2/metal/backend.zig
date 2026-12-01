@@ -143,7 +143,7 @@ pub const Metal = struct {
     }
 
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .keep_full_lone = true, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .cancel_prefill = cancelPrefillFn, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn, .reports_fill = true, .gpu_seconds = gpuSecondsFn } };
+        return .{ .keep_full_lone = true, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn, .gpu_seconds = gpuSecondsFn } };
     }
 
     /// SilentLLM PoC: cumulative GPU seconds from Metal command-buffer timestamps.
@@ -174,17 +174,10 @@ pub const Metal = struct {
     }
 
     fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
-        try self.feedUpTo(cache, ids, stream, pictures, 0);
-    }
-
-    /// SilentLLM v0.1.1: feed at most `limit` rows this call (0: all), in the same prompt_rows
-    /// blocks as `feed` — the block sequence, and so the numerics, are identical either way.
-    fn feedUpTo(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows, limit: usize) !void {
         const base = cache.len;
         var at: usize = 0;
         while (at < ids.len) {
             var end = @min(ids.len, at + st.prompt_rows);
-            if (limit > 0) end = @min(end, at + (limit -| (cache.len - base)));
             if (stream) |sm| {
                 if (sm.isCancelled()) return error.Cancelled;
                 for (sm.chunks) |x| if (x > base + at and x < base + end) {
@@ -230,16 +223,6 @@ pub const Metal = struct {
 
     fn prefillFn(ptr: *anyopaque, stream: *lanes.Stream) !void {
         const self = cast(ptr);
-        try self.openPrefill(stream);
-        const cache = try self.cacheOf(stream);
-        var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
-        defer pictures.deinit();
-        try self.feed(cache, stream.prompt()[cache.len..], stream, &pictures);
-    }
-
-    /// SilentLLM v0.1.1: the opening half of prefillFn — validate, reserve, create the cache,
-    /// restore a kept state. Shared by prefillFn and prefillStepFn.
-    fn openPrefill(self: *Metal, stream: *lanes.Stream) !void {
         try self.ring.drain();
         const ids = stream.prompt();
         if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidInklingPrompt;
@@ -272,29 +255,9 @@ pub const Metal = struct {
                 }
             } else stream.reuse_failed = true;
         }
-    }
-
-    /// SilentLLM v0.1.1: one prefill chunk (the engine's own cut, else 256 rows = st.prompt_rows),
-    /// true once the prompt pass is complete. Same block sequence as prefillFn, so the
-    /// computation — and with it the output and the KV state — is identical.
-    fn prefillStepFn(ptr: *anyopaque, stream: *lanes.Stream, max_rows: u32) !bool {
-        const self = cast(ptr);
-        if (!self.caches.contains(stream)) try self.openPrefill(stream);
-        const cache = try self.cacheOf(stream);
-        const ids = stream.prompt();
-        if (cache.len < ids.len) {
-            var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
-            defer pictures.deinit();
-            const limit: usize = if (max_rows > 0) max_rows else st.prompt_rows;
-            try self.feedUpTo(cache, ids[cache.len..], stream, &pictures, limit);
-        }
-        return cache.len >= ids.len;
-    }
-
-    /// SilentLLM v0.1.1: the host cancels between chunks — keep the state at the last chunk's end.
-    fn cancelPrefillFn(ptr: *anyopaque, stream: *lanes.Stream) !void {
-        const self = cast(ptr);
-        if (self.caches.get(stream)) |cache| stream.keepInterruptedPrefill(@intCast(cache.len));
+        var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
+        defer pictures.deinit();
+        try self.feed(cache, ids[cache.len..], stream, &pictures);
     }
 
     fn restoreSnap(self: *Metal, cache: *st.Cache, stream: *lanes.Stream, snap: *const SavedSnap) !void {
