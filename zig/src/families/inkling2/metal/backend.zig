@@ -183,8 +183,10 @@ pub const Metal = struct {
         const base = cache.len;
         var at: usize = 0;
         while (at < ids.len) {
+            if (limit > 0 and cache.len - base >= limit) break; // the limit is spent: no empty block (rows == 0 errors downstream)
             var end = @min(ids.len, at + st.prompt_rows);
             if (limit > 0) end = @min(end, at + (limit -| (cache.len - base)));
+            if (end == at) break;
             if (stream) |sm| {
                 if (sm.isCancelled()) return error.Cancelled;
                 for (sm.chunks) |x| if (x > base + at and x < base + end) {
